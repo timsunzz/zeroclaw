@@ -16,7 +16,7 @@ use crate::util::truncate_with_ellipsis;
 use anyhow::Result;
 use axum::{
     body::Bytes,
-    extract::{Query, State},
+    extract::{ConnectInfo, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Json},
     routing::{get, post},
@@ -35,19 +35,29 @@ pub const MAX_BODY_SIZE: usize = 65_536;
 pub const REQUEST_TIMEOUT_SECS: u64 = 30;
 /// Sliding window used by gateway rate limiting.
 pub const RATE_LIMIT_WINDOW_SECS: u64 = 60;
+/// Maximum length of a client key used for rate limiting.
+pub const MAX_CLIENT_KEY_LEN: usize = 64;
+/// Maximum number of distinct client keys tracked by a rate limiter.
+pub const MAX_RATE_LIMIT_KEYS: usize = 10_000;
+/// Maximum number of idempotency keys tracked at once.
+pub const MAX_IDEMPOTENCY_KEYS: usize = 10_000;
+/// Maximum length for an idempotency key header value.
+pub const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
 
 #[derive(Debug)]
 struct SlidingWindowRateLimiter {
     limit_per_window: u32,
     window: Duration,
+    max_keys: usize,
     requests: Mutex<HashMap<String, Vec<Instant>>>,
 }
 
 impl SlidingWindowRateLimiter {
-    fn new(limit_per_window: u32, window: Duration) -> Self {
+    fn new(limit_per_window: u32, window: Duration, max_keys: usize) -> Self {
         Self {
             limit_per_window,
             window,
+            max_keys: max_keys.max(1),
             requests: Mutex::new(HashMap::new()),
         }
     }
@@ -64,6 +74,24 @@ impl SlidingWindowRateLimiter {
             .requests
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        // Bound memory: prune stale keys and cap tracked cardinality.
+        // Attackers can otherwise bypass per-key rate limits by spoofing or
+        // rotating client identifiers and forcing unbounded HashMap growth.
+        if requests.len() > self.max_keys {
+            requests.retain(|_, instants| {
+                instants.retain(|instant| *instant > cutoff);
+                !instants.is_empty()
+            });
+
+            if requests.len() > self.max_keys {
+                let excess = requests.len() - self.max_keys;
+                let to_remove: Vec<String> = requests.keys().take(excess).cloned().collect();
+                for k in to_remove {
+                    requests.remove(&k);
+                }
+            }
+        }
 
         let entry = requests.entry(key.to_owned()).or_default();
         entry.retain(|instant| *instant > cutoff);
@@ -87,8 +115,8 @@ impl GatewayRateLimiter {
     fn new(pair_per_minute: u32, webhook_per_minute: u32) -> Self {
         let window = Duration::from_secs(RATE_LIMIT_WINDOW_SECS);
         Self {
-            pair: SlidingWindowRateLimiter::new(pair_per_minute, window),
-            webhook: SlidingWindowRateLimiter::new(webhook_per_minute, window),
+            pair: SlidingWindowRateLimiter::new(pair_per_minute, window, MAX_RATE_LIMIT_KEYS),
+            webhook: SlidingWindowRateLimiter::new(webhook_per_minute, window, MAX_RATE_LIMIT_KEYS),
         }
     }
 
@@ -104,13 +132,15 @@ impl GatewayRateLimiter {
 #[derive(Debug)]
 pub struct IdempotencyStore {
     ttl: Duration,
+    max_keys: usize,
     keys: Mutex<HashMap<String, Instant>>,
 }
 
 impl IdempotencyStore {
-    fn new(ttl: Duration) -> Self {
+    fn new(ttl: Duration, max_keys: usize) -> Self {
         Self {
             ttl,
+            max_keys: max_keys.max(1),
             keys: Mutex::new(HashMap::new()),
         }
     }
@@ -129,17 +159,42 @@ impl IdempotencyStore {
             return false;
         }
 
+        // Bound memory: keep a fixed maximum number of keys.
+        if keys.len() >= self.max_keys {
+            if let Some(first) = keys.keys().next().cloned() {
+                keys.remove(&first);
+            }
+        }
+
         keys.insert(key.to_owned(), now);
         true
     }
 }
 
-fn client_key_from_headers(headers: &HeaderMap) -> String {
+fn truncate_client_key(key: &str) -> String {
+    let key = key.trim();
+    if key.is_empty() {
+        return "unknown".into();
+    }
+    if key.len() <= MAX_CLIENT_KEY_LEN {
+        return key.to_owned();
+    }
+    key.chars().take(MAX_CLIENT_KEY_LEN).collect()
+}
+
+fn client_key(remote: Option<SocketAddr>, headers: &HeaderMap) -> String {
+    // Prefer the actual remote socket address. Forwarded headers are untrusted
+    // by default (they are trivially spoofable) and should only be used when
+    // you have a trusted proxy layer in front of the gateway.
+    if let Some(addr) = remote {
+        return addr.ip().to_string();
+    }
+
     for header_name in ["X-Forwarded-For", "X-Real-IP"] {
         if let Some(value) = headers.get(header_name).and_then(|v| v.to_str().ok()) {
             let first = value.split(',').next().unwrap_or("").trim();
             if !first.is_empty() {
-                return first.to_owned();
+                return truncate_client_key(first);
             }
         }
     }
@@ -244,9 +299,10 @@ pub async fn run_gateway(host: &str, port: u16, config: Config) -> Result<()> {
         config.gateway.pair_rate_limit_per_minute,
         config.gateway.webhook_rate_limit_per_minute,
     ));
-    let idempotency_store = Arc::new(IdempotencyStore::new(Duration::from_secs(
-        config.gateway.idempotency_ttl_secs.max(1),
-    )));
+    let idempotency_store = Arc::new(IdempotencyStore::new(
+        Duration::from_secs(config.gateway.idempotency_ttl_secs.max(1)),
+        MAX_IDEMPOTENCY_KEYS,
+    ));
 
     // ── Tunnel ────────────────────────────────────────────────
     let tunnel = crate::tunnel::create_tunnel(&config.tunnel)?;
@@ -326,7 +382,7 @@ pub async fn run_gateway(host: &str, port: u16, config: Config) -> Result<()> {
         ));
 
     // Run the server
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
 
     Ok(())
 }
@@ -346,8 +402,12 @@ async fn handle_health(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 /// POST /pair — exchange one-time code for bearer token
-async fn handle_pair(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    let client_key = client_key_from_headers(&headers);
+async fn handle_pair(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let client_key = client_key(Some(addr), &headers);
     if !state.rate_limiter.allow_pair(&client_key) {
         tracing::warn!("/pair rate limit exceeded for key: {client_key}");
         let err = serde_json::json!({
@@ -399,10 +459,11 @@ pub struct WebhookBody {
 /// POST /webhook — main webhook endpoint
 async fn handle_webhook(
     State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     body: Result<Json<WebhookBody>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
-    let client_key = client_key_from_headers(&headers);
+    let client_key = client_key(Some(addr), &headers);
     if !state.rate_limiter.allow_webhook(&client_key) {
         tracing::warn!("/webhook rate limit exceeded for key: {client_key}");
         let err = serde_json::json!({
@@ -461,6 +522,10 @@ async fn handle_webhook(
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
+        if idempotency_key.len() > MAX_IDEMPOTENCY_KEY_LEN {
+            let err = serde_json::json!({"error": "X-Idempotency-Key too long"});
+            return (StatusCode::BAD_REQUEST, Json(err));
+        }
         if !state.idempotency_store.record_if_new(idempotency_key) {
             tracing::info!("Webhook duplicate ignored (idempotency key: {idempotency_key})");
             let body = serde_json::json!({
@@ -724,7 +789,7 @@ mod tests {
 
     #[test]
     fn idempotency_store_rejects_duplicate_key() {
-        let store = IdempotencyStore::new(Duration::from_secs(30));
+        let store = IdempotencyStore::new(Duration::from_secs(30), 16);
         assert!(store.record_if_new("req-1"));
         assert!(!store.record_if_new("req-1"));
         assert!(store.record_if_new("req-2"));
@@ -810,7 +875,7 @@ mod tests {
             webhook_secret: None,
             pairing: Arc::new(PairingGuard::new(false, &[])),
             rate_limiter: Arc::new(GatewayRateLimiter::new(100, 100)),
-            idempotency_store: Arc::new(IdempotencyStore::new(Duration::from_secs(300))),
+            idempotency_store: Arc::new(IdempotencyStore::new(Duration::from_secs(300), 16)),
             whatsapp: None,
             whatsapp_app_secret: None,
         };
@@ -818,18 +883,20 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("X-Idempotency-Key", HeaderValue::from_static("abc-123"));
 
+        let remote = ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345)));
         let body = Ok(Json(WebhookBody {
             message: "hello".into(),
         }));
-        let first = handle_webhook(State(state.clone()), headers.clone(), body)
+        let first = handle_webhook(State(state.clone()), remote.clone(), headers.clone(), body)
             .await
             .into_response();
         assert_eq!(first.status(), StatusCode::OK);
 
+        let remote = ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345)));
         let body = Ok(Json(WebhookBody {
             message: "hello".into(),
         }));
-        let second = handle_webhook(State(state), headers, body)
+        let second = handle_webhook(State(state), remote, headers, body)
             .await
             .into_response();
         assert_eq!(second.status(), StatusCode::OK);
@@ -839,6 +906,43 @@ mod tests {
         assert_eq!(parsed["status"], "duplicate");
         assert_eq!(parsed["idempotent"], true);
         assert_eq!(provider_impl.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn webhook_rejects_too_long_idempotency_key() {
+        let provider: Arc<dyn Provider> = Arc::new(MockProvider::default());
+        let memory: Arc<dyn Memory> = Arc::new(MockMemory);
+
+        let state = AppState {
+            provider,
+            model: "test-model".into(),
+            temperature: 0.0,
+            mem: memory,
+            auto_save: false,
+            webhook_secret: None,
+            pairing: Arc::new(PairingGuard::new(false, &[])),
+            rate_limiter: Arc::new(GatewayRateLimiter::new(100, 100)),
+            idempotency_store: Arc::new(IdempotencyStore::new(Duration::from_secs(300), 16)),
+            whatsapp: None,
+            whatsapp_app_secret: None,
+        };
+
+        let long_key = "a".repeat(MAX_IDEMPOTENCY_KEY_LEN + 1);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "X-Idempotency-Key",
+            HeaderValue::from_str(&long_key).unwrap(),
+        );
+
+        let remote = ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345)));
+        let body = Ok(Json(WebhookBody {
+            message: "hello".into(),
+        }));
+
+        let resp = handle_webhook(State(state), remote, headers, body)
+            .await
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
     // ══════════════════════════════════════════════════════════
